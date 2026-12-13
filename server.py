@@ -285,22 +285,24 @@ def obtener_estado():
         autonomia = carga.get("battery_range")
 
         estado = {
-            "bateria": carga.get("usable_battery_level")
-    if carga.get("usable_battery_level") is not None
-    else carga.get("battery_level"),
+    "bateria": (
+        carga.get("usable_battery_level")
+        if carga.get("usable_battery_level") is not None
+        else carga.get("battery_level")
+    ),
 
-            "autonomia": (
-                round(autonomia * 1.609344, 1)
-                if autonomia is not None
-                else None
-            ),
+    "autonomia": (
+        round(autonomia * 1.609344, 1)
+        if autonomia is not None
+        else None
+    ),
 
-            "estadoCarga": carga.get("charging_state"),
+    "estadoCarga": carga.get("charging_state"),
 
-            "actualizado": carga.get("timestamp"),
+    "actualizado": carga.get("timestamp"),
 
-            "error": None
-        }
+    "error": None
+}
 
         resultado = redis([
             "SET",
