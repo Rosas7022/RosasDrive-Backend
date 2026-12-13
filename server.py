@@ -6,7 +6,7 @@ class Servidor(BaseHTTPRequestHandler):
 
     def do_GET(self):
 
-        if self.path not in ["/", "/health"]:
+        if self.path.split("?")[0] not in ["/", "/health"]:
             self.send_error(404)
             return
 
