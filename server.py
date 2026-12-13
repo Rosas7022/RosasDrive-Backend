@@ -1,27 +1,52 @@
-import time
-import urllib.error
-from urllib.parse import urlencode, quote
+
 import os
 import json
+import time
 import secrets
 import urllib.request
+import urllib.error
 
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlencode, quote
 from cryptography.fernet import Fernet
 
-# Variables privadas de Render
+
+# ==========================================
+# CONFIGURACION GENERAL
+# ==========================================
+
 REDIS_URL = os.environ["UPSTASH_REDIS_REST_URL"]
 REDIS_TOKEN = os.environ["UPSTASH_REDIS_REST_TOKEN"]
+
 API_KEY = os.environ["ROSAS_API_KEY"]
 ENCRYPTION_KEY = os.environ["ROSAS_ENCRYPTION_KEY"]
+
+CLIENT_ID = os.environ["TESLA_CLIENT_ID"]
+
+TESLA_API = "https://fleet-api.prd.na.vn.cloud.tesla.com"
+
+TESLA_AUTH = (
+    "https://fleet-auth.prd.vn.cloud.tesla.com"
+    "/oauth2/v3/token"
+)
+
+VERSION = "1.3"
+INTERVALO = 900
+
+CLAVE_SESION = "rosasdrive:sesion"
+CLAVE_ESTADO = "rosasdrive:estado"
+CLAVE_LIMITE = "rosasdrive:limite"
 
 if len(API_KEY) < 32:
     raise RuntimeError("API Key incorrecta")
 
 cifrador = Fernet(ENCRYPTION_KEY.encode())
 
-# Conexion con Redis
+
+# ==========================================
+# CONEXION CON UPSTASH REDIS
+# ==========================================
+
 def redis(comando):
 
     solicitud = urllib.request.Request(
@@ -45,29 +70,46 @@ def redis(comando):
 
         return datos["result"]
 
-# Funciones de cifrado
+
+# ==========================================
+# CIFRADO Y DESCIFRADO
+# ==========================================
+
 def cifrar(datos):
+
     contenido = json.dumps(datos).encode()
+
     return cifrador.encrypt(contenido).decode()
 
+
 def descifrar(datos):
+
     contenido = cifrador.decrypt(datos.encode())
+
     return json.loads(contenido)
 
-# Comprobar cifrado y almacenamiento
+
+# ==========================================
+# PRUEBA DE SEGURIDAD
+# ==========================================
+
 def probar_seguridad():
 
     try:
+
         original = {
             "prueba": secrets.token_hex(16)
         }
 
-        cifrado = cifrar(original)
-
-        clave = "rosasdrive:seguridad:" + secrets.token_hex(8)
+        clave = (
+            "rosasdrive:seguridad:"
+            + secrets.token_hex(8)
+        )
 
         escritura = redis([
-            "SET", clave, cifrado, "EX", 60
+            "SET", clave,
+            cifrar(original),
+            "EX", 60
         ])
 
         guardado = redis(["GET", clave])
@@ -80,43 +122,52 @@ def probar_seguridad():
         )
 
     except Exception as error:
+
         print(
             "Error de seguridad:",
             type(error).__name__,
             flush=True
         )
+
         return False
+
 
 seguridad_correcta = probar_seguridad()
 
-print("Cifrado verificado:", seguridad_correcta, flush=True)
-# Configuracion de Tesla Fleet API
-TESLA_API = "https://fleet-api.prd.na.vn.cloud.tesla.com"
-
-TESLA_AUTH = (
-    "https://fleet-auth.prd.vn.cloud.tesla.com"
-    "/oauth2/v3/token"
+print(
+    "Cifrado verificado:",
+    seguridad_correcta,
+    flush=True
 )
 
-CLIENT_ID = os.environ["TESLA_CLIENT_ID"]
 
-# Recuperar la sesion cifrada
+# ==========================================
+# RECUPERAR SESION DE TESLA
+# ==========================================
+
 def obtener_sesion():
 
-    guardado = redis(["GET", "rosasdrive:sesion"])
+    guardado = redis(["GET", CLAVE_SESION])
 
     if not guardado:
         raise RuntimeError("Sesion no disponible")
 
     return descifrar(guardado)
 
-# Renovar los tokens cuando sea necesario
+
+# ==========================================
+# RENOVACION AUTOMATICA DE TOKENS
+# ==========================================
+
 def obtener_token():
 
     sesion = obtener_sesion()
+
     tokens = sesion["tokens"]
 
     if time.time() >= sesion["vence"] - 120:
+
+        print("Renovando token Tesla...", flush=True)
 
         contenido = urlencode({
             "grant_type": "refresh_token",
@@ -130,7 +181,8 @@ def obtener_token():
             headers={
                 "Content-Type":
                 "application/x-www-form-urlencoded"
-            }
+            },
+            method="POST"
         )
 
         with urllib.request.urlopen(
@@ -139,35 +191,50 @@ def obtener_token():
 
             nuevos = json.load(respuesta)
 
+        if not nuevos.get("access_token"):
+            raise RuntimeError("Falta access token")
+
+        if not nuevos.get("refresh_token"):
+            raise RuntimeError("Falta refresh token")
+
         sesion["tokens"] = nuevos
+
         sesion["vence"] = (
-            time.time() + nuevos["expires_in"]
+            time.time() + int(nuevos["expires_in"])
         )
 
         resultado = redis([
             "SET",
-            "rosasdrive:sesion",
+            CLAVE_SESION,
             cifrar(sesion)
         ])
 
         if resultado != "OK":
             raise RuntimeError("No se guardo la sesion")
 
-        print("Token Tesla renovado", flush=True)
+        print(
+            "Token Tesla renovado correctamente",
+            flush=True
+        )
 
     return sesion
 
-# Consultar bateria y autonomia
+
+# ==========================================
+# CONSULTAR ESTADO DEL VEHICULO
+# ==========================================
+
 def obtener_estado():
 
-    guardado = redis(["GET", "rosasdrive:estado"])
+    guardado = redis(["GET", CLAVE_ESTADO])
 
     anterior = descifrar(guardado) if guardado else None
 
-    # Limitar consultas a Tesla a una cada 15 minutos
+    # Limitar consultas a una cada 15 minutos
+
     permiso = redis([
-        "SET", "rosasdrive:limite",
-        "1", "NX", "EX", 900
+        "SET", CLAVE_LIMITE,
+        "1", "NX", "EX", INTERVALO
     ])
 
     if permiso != "OK":
@@ -176,6 +243,10 @@ def obtener_estado():
             return anterior
 
         return {
+            "bateria": None,
+            "autonomia": None,
+            "estadoCarga": None,
+            "actualizado": None,
             "error": "Consulta pendiente"
         }
 
@@ -185,9 +256,15 @@ def obtener_estado():
 
         vin = quote(sesion["vin"], safe="")
 
+        url = (
+            TESLA_API
+            + "/api/1/vehicles/"
+            + vin
+            + "/vehicle_data_cached"
+        )
+
         solicitud = urllib.request.Request(
-            TESLA_API + "/api/1/vehicles/" + vin
-            + "/vehicle_data_cached",
+            url,
             headers={
                 "Authorization": "Bearer "
                 + sesion["tokens"]["access_token"]
@@ -200,36 +277,54 @@ def obtener_estado():
 
             datos = json.load(respuesta)["response"]
 
-        carga = datos["charge_state"]
+        carga = datos.get("charge_state") or {}
+
+        if not carga:
+            raise RuntimeError("Datos no disponibles")
 
         autonomia = carga.get("battery_range")
 
         estado = {
             "bateria": carga.get("battery_level"),
+
             "autonomia": (
                 round(autonomia * 1.609344, 1)
-                if autonomia is not None else None
+                if autonomia is not None
+                else None
             ),
+
             "estadoCarga": carga.get("charging_state"),
+
             "actualizado": carga.get("timestamp"),
+
             "error": None
         }
 
-        redis([
+        resultado = redis([
             "SET",
-            "rosasdrive:estado",
+            CLAVE_ESTADO,
             cifrar(estado)
         ])
+
+        if resultado != "OK":
+            raise RuntimeError("Error guardando estado")
+
+        print(
+            "Consulta Tesla exitosa",
+            flush=True
+        )
 
         return estado
 
     except urllib.error.HTTPError as error:
 
-        mensaje = "Tesla HTTP " + str(error.code)
+        mensaje = "Error HTTP de servicio: " + str(error.code)
 
     except Exception as error:
 
         mensaje = "Error: " + type(error).__name__
+
+    # Conservar los ultimos datos disponibles
 
     estado = anterior or {
         "bateria": None,
@@ -241,27 +336,56 @@ def obtener_estado():
     estado["error"] = mensaje
 
     redis([
-        "SET", "rosasdrive:estado", cifrar(estado)
+        "SET",
+        CLAVE_ESTADO,
+        cifrar(estado)
     ])
 
+    print(mensaje, flush=True)
+
     return estado
-# Servidor web
+
+
+# ==========================================
+# SERVIDOR WEB
+# ==========================================
+
 class Servidor(BaseHTTPRequestHandler):
 
     def responder(self, datos, codigo=200):
 
+        contenido = json.dumps(datos).encode()
+
         self.send_response(codigo)
+
         self.send_header(
-            "Content-Type", "application/json"
+            "Content-Type",
+            "application/json"
         )
-        self.send_header("Cache-Control", "no-store")
+
+        self.send_header(
+            "Cache-Control",
+            "no-store"
+        )
+
+        self.send_header(
+            "Content-Length",
+            str(len(contenido))
+        )
+
         self.end_headers()
 
-        self.wfile.write(json.dumps(datos).encode())
+        self.wfile.write(contenido)
+
+
+    # Verificar API Key
 
     def autorizado(self):
 
-        recibido = self.headers.get("Authorization", "")
+        recibido = self.headers.get(
+            "Authorization", ""
+        )
+
         esperado = "Bearer " + API_KEY
 
         return secrets.compare_digest(
@@ -269,57 +393,117 @@ class Servidor(BaseHTTPRequestHandler):
             esperado.encode()
         )
 
+
+    # Procesar solicitudes GET
+
     def do_GET(self):
 
         ruta = urlsplit(self.path).path
+
+        # RUTA PUBLICA: /health
 
         if ruta in ["/", "/health"]:
 
             self.responder({
                 "aplicacion": "RosasDrive Cloud",
-                "version": "1.2",
+                "version": VERSION,
                 "servidor": "Online"
             })
-                elif ruta == "/estado":
 
-            if not self.autorizado():
+            return
 
-                self.responder({
-                    "error": "Acceso no autorizado"
-                }, 401)
 
-                return
+        # RUTAS PRIVADAS
 
-            try:
-                self.responder(obtener_estado())
+        if ruta not in ["/estado", "/seguridad"]:
 
-            except Exception:
-                self.responder({
-                    "error": "Servidor no disponible"
-                }, 503)
-        elif ruta == "/seguridad":
-
-            if not self.autorizado():
-                self.responder({
-                    "error": "Acceso no autorizado"
-                }, 401)
-                return
-
-            self.responder({
-                "autenticado": True,
-                "cifrado_verificado": seguridad_correcta,
-                "tesla_conectado": False
-            }, 200 if seguridad_correcta else 503)
-
-        else:
             self.responder({
                 "error": "Ruta no encontrada"
             }, 404)
 
-puerto = int(os.environ.get("PORT", 10000))
+            return
 
-print("RosasDrive Cloud V1.2 iniciado", flush=True)
 
-HTTPServer(
-    ("0.0.0.0", puerto), Servidor
-).serve_forever()
+        if not self.autorizado():
+
+            self.responder({
+                "error": "Acceso no autorizado"
+            }, 401)
+
+            return
+
+
+        # RUTA: /seguridad
+
+        if ruta == "/seguridad":
+
+            try:
+
+                sesion = obtener_sesion()
+
+                sesion_guardada = bool(
+                    sesion.get("tokens")
+                    and sesion.get("vin")
+                )
+
+            except Exception:
+
+                sesion_guardada = False
+
+            self.responder({
+                "autenticado": True,
+                "cifrado_verificado": seguridad_correcta,
+                "sesion_tesla_guardada": sesion_guardada
+            }, 200 if seguridad_correcta else 503)
+
+            return
+
+
+        # RUTA: /estado
+
+        if ruta == "/estado":
+
+            try:
+
+                estado = obtener_estado()
+
+                self.responder(estado)
+
+            except Exception as error:
+
+                print(
+                    "Error del servidor:",
+                    type(error).__name__,
+                    flush=True
+                )
+
+                self.responder({
+                    "error": "Servidor no disponible"
+                }, 503)
+
+            return
+
+
+# ==========================================
+# INICIAR ROSASDRIVE CLOUD
+# ==========================================
+
+if __name__ == "__main__":
+
+    puerto = int(
+        os.environ.get("PORT", 10000)
+    )
+
+    print(
+        "RosasDrive Cloud V" + VERSION + " iniciado",
+        flush=True
+    )
+
+    print("Ruta disponible: /health", flush=True)
+    print("Ruta disponible: /seguridad", flush=True)
+    print("Ruta disponible: /estado", flush=True)
+
+    HTTPServer(
+        ("0.0.0.0", puerto),
+        Servidor
+    ).serve_forever()
