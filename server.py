@@ -1,16 +1,24 @@
 import os
 import json
+import secrets
 import urllib.request
-import uuid
 
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit
+from cryptography.fernet import Fernet
 
-# Credenciales almacenadas en Render
-REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL")
-REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+# Variables privadas de Render
+REDIS_URL = os.environ["UPSTASH_REDIS_REST_URL"]
+REDIS_TOKEN = os.environ["UPSTASH_REDIS_REST_TOKEN"]
+API_KEY = os.environ["ROSAS_API_KEY"]
+ENCRYPTION_KEY = os.environ["ROSAS_ENCRYPTION_KEY"]
 
-# Comunicacion con Redis
+if len(API_KEY) < 32:
+    raise RuntimeError("API Key incorrecta")
+
+cifrador = Fernet(ENCRYPTION_KEY.encode())
+
+# Conexion con Redis
 def redis(comando):
 
     solicitud = urllib.request.Request(
@@ -24,81 +32,120 @@ def redis(comando):
     )
 
     with urllib.request.urlopen(
-        solicitud, timeout=8
+        solicitud, timeout=10
     ) as respuesta:
 
         datos = json.load(respuesta)
 
         if "error" in datos:
-            raise RuntimeError("Error de Redis")
+            raise RuntimeError("Error Redis")
 
         return datos["result"]
 
-# Prueba de escritura y lectura
-def probar_redis():
+# Funciones de cifrado
+def cifrar(datos):
+    contenido = json.dumps(datos).encode()
+    return cifrador.encrypt(contenido).decode()
 
-    if not REDIS_URL or not REDIS_TOKEN:
-        print("Faltan variables de Upstash", flush=True)
-        return False
+def descifrar(datos):
+    contenido = cifrador.decrypt(datos.encode())
+    return json.loads(contenido)
+
+# Comprobar cifrado y almacenamiento
+def probar_seguridad():
 
     try:
+        original = {
+            "prueba": secrets.token_hex(16)
+        }
 
-        clave = "rosasdrive:prueba:" + uuid.uuid4().hex
+        cifrado = cifrar(original)
+
+        clave = "rosasdrive:seguridad:" + secrets.token_hex(8)
 
         escritura = redis([
-            "SET", clave, "Conexion exitosa", "EX", 60
+            "SET", clave, cifrado, "EX", 60
         ])
 
-        lectura = redis(["GET", clave])
+        guardado = redis(["GET", clave])
 
-        correcto = (
+        recuperado = descifrar(guardado)
+
+        return (
             escritura == "OK"
-            and lectura == "Conexion exitosa"
+            and recuperado == original
         )
-
-        print("Redis conectado:", correcto, flush=True)
-
-        return correcto
 
     except Exception as error:
-
         print(
-            "Error Redis:", type(error).__name__,
+            "Error de seguridad:",
+            type(error).__name__,
             flush=True
         )
-
         return False
 
-redis_conectado = probar_redis()
+seguridad_correcta = probar_seguridad()
+
+print("Cifrado verificado:", seguridad_correcta, flush=True)
 
 # Servidor web
 class Servidor(BaseHTTPRequestHandler):
+
+    def responder(self, datos, codigo=200):
+
+        self.send_response(codigo)
+        self.send_header(
+            "Content-Type", "application/json"
+        )
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+        self.wfile.write(json.dumps(datos).encode())
+
+    def autorizado(self):
+
+        recibido = self.headers.get("Authorization", "")
+        esperado = "Bearer " + API_KEY
+
+        return secrets.compare_digest(
+            recibido.encode(),
+            esperado.encode()
+        )
 
     def do_GET(self):
 
         ruta = urlsplit(self.path).path
 
-        if ruta not in ["/", "/health"]:
-            self.send_error(404)
-            return
+        if ruta in ["/", "/health"]:
 
-        datos = {
-            "aplicacion": "RosasDrive Cloud",
-            "version": "1.1",
-            "servidor": "Online",
-            "redis_conectado": redis_conectado,
-            "tesla_conectado": False
-        }
+            self.responder({
+                "aplicacion": "RosasDrive Cloud",
+                "version": "1.2",
+                "servidor": "Online"
+            })
 
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
+        elif ruta == "/seguridad":
 
-        self.wfile.write(json.dumps(datos).encode())
+            if not self.autorizado():
+                self.responder({
+                    "error": "Acceso no autorizado"
+                }, 401)
+                return
+
+            self.responder({
+                "autenticado": True,
+                "cifrado_verificado": seguridad_correcta,
+                "tesla_conectado": False
+            }, 200 if seguridad_correcta else 503)
+
+        else:
+            self.responder({
+                "error": "Ruta no encontrada"
+            }, 404)
 
 puerto = int(os.environ.get("PORT", 10000))
 
-print("RosasDrive Cloud iniciado", flush=True)
+print("RosasDrive Cloud V1.2 iniciado", flush=True)
 
 HTTPServer(
     ("0.0.0.0", puerto), Servidor
