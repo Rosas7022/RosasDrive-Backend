@@ -30,12 +30,12 @@ TESLA_AUTH = (
     "/oauth2/v3/token"
 )
 
-VERSION = "1.3"
+VERSION = "1.4"
 INTERVALO = 900
 
 CLAVE_SESION = "rosasdrive:sesion"
-CLAVE_ESTADO = "rosasdrive:estado"
-CLAVE_LIMITE = "rosasdrive:limite"
+CLAVE_ESTADO = "rosasdrive:estado:v14"
+CLAVE_LIMITE = "rosasdrive:limite:v14"
 
 if len(API_KEY) < 32:
     raise RuntimeError("API Key incorrecta")
@@ -285,7 +285,9 @@ def obtener_estado():
         autonomia = carga.get("battery_range")
 
         estado = {
-            "bateria": carga.get("battery_level"),
+            "bateria": carga.get("usable_battery_level")
+    if carga.get("usable_battery_level") is not None
+    else carga.get("battery_level"),
 
             "autonomia": (
                 round(autonomia * 1.609344, 1)
