@@ -3,6 +3,7 @@ import os
 import json
 import time
 import secrets
+import base64
 import urllib.request
 import urllib.error
 
@@ -30,7 +31,7 @@ TESLA_AUTH = (
     "/oauth2/v3/token"
 )
 
-VERSION = "1.4"
+VERSION = "1.5"
 INTERVALO = 900
 
 CLAVE_SESION = "rosasdrive:sesion"
@@ -285,24 +286,22 @@ def obtener_estado():
         autonomia = carga.get("battery_range")
 
         estado = {
-    "bateria": (
-        carga.get("usable_battery_level")
-        if carga.get("usable_battery_level") is not None
-        else carga.get("battery_level")
-    ),
+            "bateria": carga.get("usable_battery_level")
+    if carga.get("usable_battery_level") is not None
+    else carga.get("battery_level"),
 
-    "autonomia": (
-        round(autonomia * 1.609344, 1)
-        if autonomia is not None
-        else None
-    ),
+            "autonomia": (
+                round(autonomia * 1.609344, 1)
+                if autonomia is not None
+                else None
+            ),
 
-    "estadoCarga": carga.get("charging_state"),
+            "estadoCarga": carga.get("charging_state"),
 
-    "actualizado": carga.get("timestamp"),
+            "actualizado": carga.get("timestamp"),
 
-    "error": None
-}
+            "error": None
+        }
 
         resultado = redis([
             "SET",
@@ -348,6 +347,81 @@ def obtener_estado():
     print(mensaje, flush=True)
 
     return estado
+
+
+# ==========================================
+# DIAGNOSTICO DE COMANDOS (SOLO CONSULTA)
+# ==========================================
+
+def alcance_comandos(tokens):
+    # El JWT se lee solo para diagnostico, no para autorizar solicitudes.
+    # La autorizacion real corresponde a Tesla.
+    alcance = tokens.get("scope")
+    if alcance is None:
+        try:
+            segmento = tokens["access_token"].split(".")[1]
+            segmento += "=" * (-len(segmento) % 4)
+            datos = json.loads(base64.urlsafe_b64decode(segmento))
+            alcance = datos.get("scp", datos.get("scope"))
+        except Exception:
+            return None
+    if isinstance(alcance, str):
+        alcance = alcance.split()
+    if isinstance(alcance, list):
+        return "vehicle_cmds" in alcance
+    return None
+
+
+def interpretar_flotilla(datos, vin):
+    respuesta = datos.get("response")
+    if not isinstance(respuesta, dict):
+        raise ValueError("Respuesta fleet_status desconocida")
+    info = respuesta.get("vehicle_info") or {}
+    vehiculo = info.get(vin) or {} if isinstance(info, dict) else {}
+    vinculada = None
+    if vin in (respuesta.get("key_paired_vins") or []):
+        vinculada = True
+    elif vin in (respuesta.get("unpaired_vins") or []):
+        vinculada = False
+    protocolo = vehiculo.get("vehicle_command_protocol_required")
+    return {
+        "llave_virtual_vinculada": vinculada,
+        "requiere_comandos_firmados": protocolo if isinstance(protocolo, bool) else None,
+    }
+
+
+def diagnosticar_comandos():
+    sesion = obtener_token()
+    tokens = sesion["tokens"]
+    vin = sesion["vin"]
+    resultado = {
+        "permiso_vehicle_cmds": alcance_comandos(tokens),
+        "llave_virtual_vinculada": None,
+        "requiere_comandos_firmados": None,
+        "fleet_status_http": None,
+        "error": None,
+        "solo_diagnostico": True,
+    }
+    solicitud = urllib.request.Request(
+        TESLA_API + "/api/1/vehicles/fleet_status",
+        data=json.dumps({"vins": [vin]}).encode(),
+        headers={
+            "Authorization": "Bearer " + tokens["access_token"],
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(solicitud, timeout=20) as respuesta:
+            resultado["fleet_status_http"] = respuesta.status
+            datos = json.load(respuesta)
+        resultado.update(interpretar_flotilla(datos, vin))
+    except urllib.error.HTTPError as error:
+        resultado["fleet_status_http"] = error.code
+        resultado["error"] = "Tesla rechazo la consulta de flotilla"
+    except Exception as error:
+        resultado["error"] = "Diagnostico incompleto: " + type(error).__name__
+    return resultado
 
 
 # ==========================================
@@ -419,7 +493,7 @@ class Servidor(BaseHTTPRequestHandler):
 
         # RUTAS PRIVADAS
 
-        if ruta not in ["/estado", "/seguridad"]:
+        if ruta not in ["/estado", "/seguridad", "/diagnostico-comandos"]:
 
             self.responder({
                 "error": "Ruta no encontrada"
@@ -460,6 +534,16 @@ class Servidor(BaseHTTPRequestHandler):
                 "sesion_tesla_guardada": sesion_guardada
             }, 200 if seguridad_correcta else 503)
 
+            return
+
+
+        # RUTA: /diagnostico-comandos (privada, no acciona el auto)
+        if ruta == "/diagnostico-comandos":
+            try:
+                self.responder(diagnosticar_comandos())
+            except Exception as error:
+                print("Error diagnostico:", type(error).__name__, flush=True)
+                self.responder({"error": "Diagnostico no disponible"}, 503)
             return
 
 
@@ -506,6 +590,7 @@ if __name__ == "__main__":
     print("Ruta disponible: /health", flush=True)
     print("Ruta disponible: /seguridad", flush=True)
     print("Ruta disponible: /estado", flush=True)
+    print("Ruta disponible: /diagnostico-comandos", flush=True)
 
     HTTPServer(
         ("0.0.0.0", puerto),
